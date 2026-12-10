@@ -13,6 +13,7 @@ mkdir "$tmp/bin"
 cat > "$tmp/bin/psst-bin" <<'FAKE'
 #!/bin/sh
 case "$*" in
+  --setup) echo "SETUP OUTPUT"; exit 0 ;;
   *boom*) echo "psst: simulated failure" >&2; exit 3 ;;
 esac
 echo "echo hello from psst"
@@ -73,4 +74,12 @@ wait_for '*READY> *' || fail "no prompt after failing psst"
 got=$(buffer_now)
 [[ -z $got ]] || fail "failed psst must not preload anything, buffer was: $got"
 
-print "PASS: zsh integration preloads the command and leaves the buffer empty on failure"
+# 3) flags (--setup, --config, --help) show their output instead of preloading it
+zpty -w -n z $'\x15'
+acc=
+zpty -w z 'psst --setup'
+wait_for '*SETUP OUTPUT*READY> *' || fail "psst --setup output was not shown (output: ${(q+)acc})"
+got=$(buffer_now)
+[[ -z $got ]] || fail "psst --setup must not preload its output, buffer was: $got"
+
+print "PASS: zsh integration preloads the command, leaves the buffer empty on failure, and passes flags through"

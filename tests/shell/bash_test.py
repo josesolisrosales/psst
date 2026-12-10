@@ -28,6 +28,7 @@ if not version or int(version[0]) < 4:
 
 FAKE = """#!/bin/sh
 case "$*" in
+  --setup) echo "SETUP OUTPUT"; exit 0 ;;
   *boom*) echo "psst: simulated failure" >&2; exit 3 ;;
 esac
 echo "echo hello from psst"
@@ -98,5 +99,11 @@ os.write(fd, b"\r")
 after = read_for(1.5)
 if "hello from psst" in after:
     finish(1, f"FAIL: a failed psst must not preload anything (screen: {after!r})")
+
+# 3) flags (--setup, --config, --help) show their output instead of preloading it
+os.write(fd, b"psst --setup\n")
+setup_out = read_for(5.0, until="SETUP OUTPUT")
+if "SETUP OUTPUT" not in setup_out or "READY> SETUP OUTPUT" in setup_out:
+    finish(1, f"FAIL: psst --setup output must be printed, not preloaded (screen: {setup_out!r})")
 
 finish(0, f"PASS: bash {version[1].split('(')[0].strip()} preloads the command and does nothing on failure")

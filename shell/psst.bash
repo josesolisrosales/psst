@@ -14,6 +14,8 @@ __psst_prompt() {
 PROMPT_COMMAND="__psst_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 psst() {
   local cmd
+  # flags (--setup, --config, --help) talk to the terminal; don't capture their output
+  case "$1" in -*) command psst-bin "$@"; return ;; esac
   cmd="$(command psst-bin "$@")" || return $?
   __psst_pending="$cmd"
   history -s "$cmd"   # fallback: also reachable with Up-arrow
