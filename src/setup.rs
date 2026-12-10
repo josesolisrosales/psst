@@ -30,6 +30,42 @@ pub fn config_get(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// True if an rc file's active (non-comment) lines load the psst shell function.
+pub fn rc_has_integration(rc_text: &str) -> bool {
+    rc_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .any(|l| l.contains("psst-bin init") || l.contains("psst.zsh") || l.contains("psst.bash"))
+}
+
+/// What to tell the user about shell integration, given `$SHELL` and the rc file's text.
+/// Never edits anything; it only returns the line for the user to add.
+fn hint_for(shell_path: &str, rc_text: Option<&str>) -> String {
+    let shell = shell_path.rsplit('/').next().unwrap_or("");
+    let rc = match shell {
+        "zsh" => "~/.zshrc",
+        "bash" => "~/.bashrc",
+        _ => return "Shell integration supports zsh and bash only; see the README.".into(),
+    };
+    if rc_text.is_some_and(rc_has_integration) {
+        return format!("Shell integration already appears in {rc}.");
+    }
+    format!("To preload commands at your prompt, add this line to {rc} and restart your shell:\n\n  eval \"$(psst-bin init {shell})\"")
+}
+
+fn integration_hint() -> String {
+    let shell = env::var("SHELL").unwrap_or_default();
+    let home = env::var("HOME").unwrap_or_default();
+    let rc_name = if shell.ends_with("bash") {
+        ".bashrc"
+    } else {
+        ".zshrc"
+    };
+    let text = fs::read_to_string(PathBuf::from(home).join(rc_name)).ok();
+    hint_for(&shell, text.as_deref())
+}
+
 struct Option_ {
     id: &'static str,
     label: &'static str,
@@ -290,5 +326,40 @@ pub fn run() {
             ),
             Err(e) => println!("  test failed: {e}\nRe-run `psst --setup` to pick another option."),
         }
+    }
+
+    println!("\n{}", integration_hint());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rc_detects_active_integration_lines() {
+        assert!(rc_has_integration(
+            "export A=1\neval \"$(psst-bin init zsh)\"\n"
+        ));
+        assert!(rc_has_integration("source ~/psst/shell/psst.zsh"));
+        assert!(!rc_has_integration(
+            "# eval \"$(psst-bin init zsh)\"\nexport A=1\n"
+        ));
+        assert!(!rc_has_integration(""));
+    }
+
+    #[test]
+    fn hint_prints_exact_line_when_missing() {
+        let h = hint_for("/bin/zsh", Some("export A=1\n"));
+        assert!(h.contains("~/.zshrc"));
+        assert!(h.contains("eval \"$(psst-bin init zsh)\""));
+        assert!(hint_for("/bin/zsh", None).contains("eval \"$(psst-bin init zsh)\""));
+        assert!(hint_for("/usr/bin/bash", None).contains("psst-bin init bash"));
+    }
+
+    #[test]
+    fn hint_reports_already_installed_and_unknown_shells() {
+        let h = hint_for("/bin/zsh", Some("eval \"$(psst-bin init zsh)\""));
+        assert!(h.contains("already"));
+        assert!(hint_for("/usr/bin/fish", None).contains("zsh and bash"));
     }
 }

@@ -256,12 +256,22 @@ fn run(backend: &str, q: &str, sys: &str, model: Option<String>) -> Result<Strin
     }
 }
 
+/// The shell function for `psst-bin init <shell>`, embedded from shell/.
+fn init_script(shell: &str) -> Option<&'static str> {
+    match shell {
+        "zsh" => Some(include_str!("../shell/psst.zsh")),
+        "bash" => Some(include_str!("../shell/psst.bash")),
+        _ => None,
+    }
+}
+
 const HELP: &str = "psst: turn a request into a shell command, preloaded at your next prompt
 
 usage:
   psst \"what you want to do\"
   psst --setup     detect/choose a backend (ollama, bedrock, claude-code, anthropic, openai)
   psst --config    show the active backend, model and config path
+  psst-bin init zsh|bash   print the shell function (eval it from your rc file)
   psst --help
 
 env overrides: PSST_BACKEND, PSST_MODEL, PSST_HOST (see README)";
@@ -270,6 +280,19 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--setup") => return setup::run(),
+        // Exactly `init <shell>`; longer input such as `init a git repo` stays a query.
+        Some("init") if args.len() == 2 => {
+            return match init_script(&args[1]) {
+                Some(script) => print!("{script}"),
+                None => {
+                    eprintln!(
+                        "psst: unsupported shell '{}' (supported: zsh, bash)",
+                        args[1]
+                    );
+                    exit(2);
+                }
+            };
+        }
         Some("--help") | Some("-h") => return println!("{HELP}"),
         Some("--config") => {
             println!(
