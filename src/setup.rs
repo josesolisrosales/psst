@@ -22,8 +22,14 @@ pub fn config_path() -> PathBuf {
 
 /// Look up `key` (e.g. "backend") in the config file.
 pub fn config_get(key: &str) -> Option<String> {
-    let text = fs::read_to_string(config_path()).ok()?;
+    parse_config(&fs::read_to_string(config_path()).ok()?, key)
+}
+
+/// Find `key` in `key=value` text. Whitespace around keys and values is ignored;
+/// lines without `=` (including blanks and `#` comments) are skipped; empty values count as unset.
+fn parse_config(text: &str, key: &str) -> Option<String> {
     text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split_once('='))
         .find(|(k, _)| k.trim() == key)
         .map(|(_, v)| v.trim().to_string())
@@ -334,6 +340,30 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_config_reads_trimmed_values() {
+        let text = "backend = openai\nmodel=gpt-4o-mini\n";
+        assert_eq!(parse_config(text, "backend").as_deref(), Some("openai"));
+        assert_eq!(parse_config(text, "model").as_deref(), Some("gpt-4o-mini"));
+    }
+
+    #[test]
+    fn parse_config_skips_comments_blanks_and_missing_or_empty_keys() {
+        let text = "# backend=ollama\n\nmodel=\nnoequals\nbackend=bedrock\n";
+        assert_eq!(parse_config(text, "backend").as_deref(), Some("bedrock"));
+        assert_eq!(parse_config(text, "model"), None);
+        assert_eq!(parse_config(text, "host"), None);
+        assert_eq!(parse_config("", "backend"), None);
+    }
+
+    #[test]
+    fn parse_config_keeps_equals_signs_inside_values() {
+        assert_eq!(
+            parse_config("host=http://x/?a=b", "host").as_deref(),
+            Some("http://x/?a=b")
+        );
+    }
 
     #[test]
     fn rc_detects_active_integration_lines() {

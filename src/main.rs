@@ -80,7 +80,40 @@ fn few_shot(query: &str) -> Vec<Value> {
     m
 }
 
+/// Newer models reject `temperature`; their error says so.
+fn temperature_deprecated(err: &str) -> bool {
+    err.contains("temperature") && err.contains("deprecated")
+}
+
+/// Copy of a request body with `temperature` removed (top level, or Bedrock's `inferenceConfig`).
+fn without_temperature(body: &Value) -> Value {
+    let mut b = body.clone();
+    if let Some(o) = b.as_object_mut() {
+        o.remove("temperature");
+    }
+    if let Some(o) = b.get_mut("inferenceConfig").and_then(Value::as_object_mut) {
+        o.remove("temperature");
+    }
+    b
+}
+
+/// POST JSON. Sends temperature 0; if the model says `temperature` is deprecated,
+/// retries once without it.
 fn post(url: &str, headers: &[(&str, String)], body: Value, secs: u64) -> Result<Value, String> {
+    match post_once(url, headers, &body, secs) {
+        Err(e) if temperature_deprecated(&e) => {
+            post_once(url, headers, &without_temperature(&body), secs)
+        }
+        r => r,
+    }
+}
+
+fn post_once(
+    url: &str,
+    headers: &[(&str, String)],
+    body: &Value,
+    secs: u64,
+) -> Result<Value, String> {
     let mut req = ureq::post(url).timeout(Duration::from_secs(secs));
     for (k, v) in headers {
         req = req.set(k, v);
@@ -177,29 +210,44 @@ fn bedrock(query: &str, system: &str, model: Option<String>) -> Result<String, S
 
     let v: Value = if let Ok(tok) = env::var("AWS_BEARER_TOKEN_BEDROCK") {
         let enc = model.replace(':', "%3A");
+        // PSST_BEDROCK_ENDPOINT lets tests (and VPC endpoints) replace the default host.
+        let endpoint = env::var("PSST_BEDROCK_ENDPOINT")
+            .unwrap_or_else(|_| format!("https://bedrock-runtime.{region}.amazonaws.com"));
         post(
-            &format!("https://bedrock-runtime.{region}.amazonaws.com/model/{enc}/converse"),
+            &format!("{endpoint}/model/{enc}/converse"),
             &[("Authorization", format!("Bearer {tok}"))],
             json!({"messages": messages, "system": sys, "inferenceConfig": cfg}),
             30,
         )
         .map_err(|e| format!("bedrock: {e}"))?
     } else {
-        let out = Command::new("aws")
-            .args(["bedrock-runtime", "converse", "--region", &region, "--model-id", &model,
-                   "--messages", &Value::Array(messages).to_string(),
-                   "--system", &sys.to_string(),
-                   "--inference-config", &cfg.to_string(),
-                   "--output", "json"])
-            .output()
-            .map_err(|e| format!("bedrock: cannot run `aws` ({e}); install AWS CLI v2 or set AWS_BEARER_TOKEN_BEDROCK"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "bedrock (region {region}, model {model}): {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        let messages = Value::Array(messages).to_string();
+        let converse = |cfg: &Value| -> Result<Value, String> {
+            let out = Command::new("aws")
+                .args(["bedrock-runtime", "converse", "--region", &region, "--model-id", &model,
+                       "--messages", &messages, "--system", &sys.to_string(),
+                       "--inference-config", &cfg.to_string(), "--output", "json"])
+                .output()
+                .map_err(|e| format!("bedrock: cannot run `aws` ({e}); install AWS CLI v2 or set AWS_BEARER_TOKEN_BEDROCK"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "bedrock (region {region}, model {model}): {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            serde_json::from_slice(&out.stdout).map_err(|e| format!("bedrock: bad response: {e}"))
+        };
+        match converse(&cfg) {
+            // same one-shot retry as post(): newer models reject `temperature`
+            Err(e) if temperature_deprecated(&e) => {
+                let mut retry = cfg.clone();
+                if let Some(o) = retry.as_object_mut() {
+                    o.remove("temperature");
+                }
+                converse(&retry)?
+            }
+            r => r?,
         }
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("bedrock: bad response: {e}"))?
     };
     Ok(v["output"]["message"]["content"][0]["text"]
         .as_str()
@@ -359,7 +407,58 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, setting, temperature_deprecated, without_temperature};
+    use serde_json::json;
+
+    #[test]
+    fn temperature_is_removed_at_top_level_and_in_inference_config() {
+        let b = without_temperature(&json!({"temperature": 0, "max_tokens": 1}));
+        assert_eq!(b, json!({"max_tokens": 1}));
+        let b =
+            without_temperature(&json!({"inferenceConfig": {"temperature": 0, "maxTokens": 1}}));
+        assert_eq!(b, json!({"inferenceConfig": {"maxTokens": 1}}));
+    }
+
+    #[test]
+    fn only_deprecation_errors_trigger_the_retry() {
+        assert!(temperature_deprecated(
+            "HTTP 400: `temperature` is deprecated for this model."
+        ));
+        assert!(!temperature_deprecated("HTTP 401: bad key"));
+        assert!(!temperature_deprecated(
+            "temperature must be between 0 and 1"
+        ));
+    }
+
+    /// Env and the config file are process-global, so every precedence check lives in one test.
+    #[test]
+    fn setting_prefers_env_over_config_file() {
+        let dir = std::env::temp_dir().join(format!("psst-unit-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("psst")).unwrap();
+        std::fs::write(dir.join("psst/config"), "backend=openai\n").unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+
+        std::env::set_var("PSST_BACKEND", "ollama");
+        assert_eq!(
+            setting("backend").as_deref(),
+            Some("ollama"),
+            "env beats config"
+        );
+        std::env::remove_var("PSST_BACKEND");
+        assert_eq!(
+            setting("backend").as_deref(),
+            Some("openai"),
+            "falls back to config"
+        );
+        assert_eq!(setting("model"), None, "unset everywhere");
+
+        std::fs::remove_file(dir.join("psst/config")).unwrap();
+        assert_eq!(
+            setting("backend"),
+            None,
+            "missing config file is not an error"
+        );
+    }
 
     #[test]
     fn clean_keeps_sh_prefixed_commands() {
