@@ -52,15 +52,17 @@ fn system_prompt() -> String {
 }
 
 fn clean(raw: &str) -> String {
-    let s = raw.trim();
-    let s = s
-        .trim_start_matches("```")
-        .trim_start_matches("bash")
-        .trim_start_matches("sh");
-    let line = s
+    // A fence line is "```" optionally followed by a language tag; only that exact
+    // tag is dropped, so commands that merely start with "sh"/"bash" survive.
+    let line = raw
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .map(|l| match l.strip_prefix("```") {
+            Some(rest) if matches!(rest.trim(), "" | "bash" | "sh" | "zsh" | "shell") => "",
+            Some(rest) => rest,
+            None => l,
+        })
+        .find(|l| !l.is_empty())
         .unwrap_or("");
     line.trim_matches('`')
         .trim_start_matches("$ ")
@@ -329,5 +331,28 @@ fn main() {
             eprintln!("psst: {e}");
             exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean;
+
+    #[test]
+    fn clean_keeps_sh_prefixed_commands() {
+        assert_eq!(clean("sha256sum f"), "sha256sum f");
+        assert_eq!(clean("shutdown -h now"), "shutdown -h now");
+        assert_eq!(clean("bash -c 'ls'"), "bash -c 'ls'");
+    }
+
+    #[test]
+    fn clean_strips_fences_prefix_and_extra_lines() {
+        assert_eq!(clean("```bash\nls -la\n```"), "ls -la");
+        assert_eq!(clean("```\nls\n```"), "ls");
+        assert_eq!(clean("`ls`"), "ls");
+        assert_eq!(clean("$ ls"), "ls");
+        assert_eq!(clean("ls\npwd"), "ls");
+        assert_eq!(clean("  \n \t"), "");
+        assert_eq!(clean(""), "");
     }
 }
