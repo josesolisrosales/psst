@@ -1,0 +1,333 @@
+//! psst-bin: turn a natural-language request into one shell command.
+//! Prints ONLY the command to stdout (status/errors go to stderr) so the
+//! shell wrapper can capture it and preload it into the next prompt.
+//!
+//! Backends (PSST_BACKEND): ollama (default) | bedrock | anthropic | openai | claude-code | auto
+//! auto = try ollama, bedrock, anthropic (if key), openai (if key), then claude-code.
+
+mod setup;
+
+use serde_json::{json, Value};
+use std::{
+    env,
+    io::IsTerminal,
+    process::{exit, Command},
+    time::Duration,
+};
+
+const SYSTEM: &str = "You convert a request into exactly ONE shell command.\n\
+Rules:\n\
+- Output the command only. No explanation, no markdown, no backticks, no comments.\n\
+- One line. Use pipes or && if needed.\n\
+- Prefer read-only commands unless the request clearly asks to change something.\n\
+- Never invent flags. If unsure, use the simplest well-known form.\n\
+- Target shell: {SHELL}. OS: {OS}.";
+
+const SHOTS: &[(&str, &str)] = &[
+    ("list all iam users in an aws account", "aws iam list-users"),
+    (
+        "find files larger than 100MB under current dir",
+        "find . -type f -size +100M",
+    ),
+    ("show listening tcp ports", "lsof -iTCP -sTCP:LISTEN -n -P"),
+    (
+        "undo last git commit but keep changes",
+        "git reset --soft HEAD~1",
+    ),
+    ("list running docker containers", "docker ps"),
+];
+
+/// Resolve a setting: env PSST_<NAME> wins, then ~/.config/psst/config.
+fn setting(name: &str) -> Option<String> {
+    env::var(format!("PSST_{}", name.to_uppercase()))
+        .ok()
+        .or_else(|| setup::config_get(name))
+}
+
+fn system_prompt() -> String {
+    let shell = env::var("SHELL").unwrap_or_else(|_| "zsh".into());
+    SYSTEM
+        .replace("{SHELL}", &shell)
+        .replace("{OS}", env::consts::OS)
+}
+
+fn clean(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s
+        .trim_start_matches("```")
+        .trim_start_matches("bash")
+        .trim_start_matches("sh");
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .unwrap_or("");
+    line.trim_matches('`')
+        .trim_start_matches("$ ")
+        .trim()
+        .to_string()
+}
+
+fn few_shot(query: &str) -> Vec<Value> {
+    let mut m = Vec::new();
+    for (q, c) in SHOTS {
+        m.push(json!({"role": "user", "content": q}));
+        m.push(json!({"role": "assistant", "content": c}));
+    }
+    m.push(json!({"role": "user", "content": query}));
+    m
+}
+
+fn post(url: &str, headers: &[(&str, String)], body: Value, secs: u64) -> Result<Value, String> {
+    let mut req = ureq::post(url).timeout(Duration::from_secs(secs));
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    req.send_json(body)
+        .map_err(|e| match e {
+            // surface API error bodies (bad key, unknown model, ...)
+            ureq::Error::Status(code, r) => {
+                format!("HTTP {code}: {}", r.into_string().unwrap_or_default())
+            }
+            e => e.to_string(),
+        })?
+        .into_json::<Value>()
+        .map_err(|e| e.to_string())
+}
+
+fn ollama(query: &str, system: &str, model: Option<String>) -> Result<String, String> {
+    let host = setting("host").unwrap_or_else(|| "http://localhost:11434".into());
+    let model = model.unwrap_or_else(|| "qwen2.5-coder:3b".into());
+    let mut messages = vec![json!({"role": "system", "content": system})];
+    messages.extend(few_shot(query));
+    let v = post(
+        &format!("{host}/api/chat"),
+        &[],
+        json!({"model": model, "messages": messages, "stream": false, "keep_alive": "30m",
+               "options": {"temperature": 0, "top_k": 1, "num_predict": 128, "stop": ["\n\n"]}}),
+        60,
+    )
+    .map_err(|e| format!("ollama ({host}, model {model}): {e}"))?;
+    Ok(v["message"]["content"].as_str().unwrap_or("").to_string())
+}
+
+fn anthropic(query: &str, system: &str, model: Option<String>) -> Result<String, String> {
+    let key = env::var("PSST_ANTHROPIC_API_KEY")
+        .or_else(|_| env::var("ANTHROPIC_API_KEY"))
+        .map_err(|_| "anthropic: set ANTHROPIC_API_KEY (or PSST_ANTHROPIC_API_KEY)".to_string())?;
+    let base =
+        env::var("PSST_ANTHROPIC_BASE").unwrap_or_else(|_| "https://api.anthropic.com".into());
+    let model = model.unwrap_or_else(|| "claude-haiku-4-5".into());
+    let v = post(
+        &format!("{base}/v1/messages"),
+        &[
+            ("x-api-key", key),
+            ("anthropic-version", "2023-06-01".into()),
+        ],
+        json!({"model": model, "system": system, "messages": few_shot(query),
+               "max_tokens": 128, "temperature": 0}),
+        30,
+    )
+    .map_err(|e| format!("anthropic: {e}"))?;
+    Ok(v["content"][0]["text"].as_str().unwrap_or("").to_string())
+}
+
+fn openai(query: &str, system: &str, model: Option<String>) -> Result<String, String> {
+    let key = env::var("PSST_OPENAI_API_KEY")
+        .or_else(|_| env::var("OPENAI_API_KEY"))
+        .map_err(|_| "openai: set OPENAI_API_KEY (or PSST_OPENAI_API_KEY)".to_string())?;
+    // Any OpenAI-compatible server works (LM Studio, vLLM, llama.cpp, OpenRouter...)
+    let base = env::var("PSST_OPENAI_BASE").unwrap_or_else(|_| "https://api.openai.com/v1".into());
+    let model = model.unwrap_or_else(|| "gpt-4o-mini".into());
+    let mut messages = vec![json!({"role": "system", "content": system})];
+    messages.extend(few_shot(query));
+    let v = post(
+        &format!("{base}/chat/completions"),
+        &[("Authorization", format!("Bearer {key}"))],
+        json!({"model": model, "messages": messages, "temperature": 0, "max_tokens": 128}),
+        30,
+    )
+    .map_err(|e| format!("openai: {e}"))?;
+    Ok(v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string())
+}
+
+/// Amazon Bedrock via the Converse API, reusing the same AWS identity as Claude Code.
+/// - AWS_BEARER_TOKEN_BEDROCK set -> direct HTTPS with bearer token (no AWS CLI needed)
+/// - otherwise -> `aws bedrock-runtime converse` (profile / SSO / assumed role all work)
+///
+/// Model: PSST_MODEL, else Claude Code's ANTHROPIC_DEFAULT_HAIKU_MODEL, else a default.
+fn bedrock(query: &str, system: &str, model: Option<String>) -> Result<String, String> {
+    let model = model
+        .or_else(|| env::var("ANTHROPIC_DEFAULT_HAIKU_MODEL").ok())
+        .unwrap_or_else(|| "global.anthropic.claude-haiku-4-5-20251001-v1:0".into());
+    let region = env::var("AWS_REGION")
+        .or_else(|_| env::var("AWS_DEFAULT_REGION"))
+        .unwrap_or_else(|_| "us-east-1".into());
+    let messages: Vec<Value> = few_shot(query)
+        .into_iter()
+        .map(|m| json!({"role": m["role"], "content": [{"text": m["content"]}]}))
+        .collect();
+    let sys = json!([{"text": system}]);
+    let cfg = json!({"maxTokens": 128, "temperature": 0});
+
+    let v: Value = if let Ok(tok) = env::var("AWS_BEARER_TOKEN_BEDROCK") {
+        let enc = model.replace(':', "%3A");
+        post(
+            &format!("https://bedrock-runtime.{region}.amazonaws.com/model/{enc}/converse"),
+            &[("Authorization", format!("Bearer {tok}"))],
+            json!({"messages": messages, "system": sys, "inferenceConfig": cfg}),
+            30,
+        )
+        .map_err(|e| format!("bedrock: {e}"))?
+    } else {
+        let out = Command::new("aws")
+            .args(["bedrock-runtime", "converse", "--region", &region, "--model-id", &model,
+                   "--messages", &Value::Array(messages).to_string(),
+                   "--system", &sys.to_string(),
+                   "--inference-config", &cfg.to_string(),
+                   "--output", "json"])
+            .output()
+            .map_err(|e| format!("bedrock: cannot run `aws` ({e}); install AWS CLI v2 or set AWS_BEARER_TOKEN_BEDROCK"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "bedrock (region {region}, model {model}): {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("bedrock: bad response: {e}"))?
+    };
+    Ok(v["output"]["message"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_string())
+}
+
+/// Reuse an already-authenticated Claude Code install via headless mode.
+/// Slower to start than a raw API call, but needs no key of its own.
+fn claude_code(query: &str, system: &str, model: Option<String>) -> Result<String, String> {
+    let bin = env::var("PSST_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
+    let model = model.unwrap_or_else(|| "haiku".into());
+    let examples: String = SHOTS
+        .iter()
+        .map(|(q, c)| format!("Request: {q}\nCommand: {c}\n"))
+        .collect();
+    let prompt = format!("{examples}Request: {query}\nCommand:");
+    let out = Command::new(&bin)
+        .args([
+            "-p",
+            &prompt,
+            "--model",
+            &model,
+            "--system-prompt",
+            system,
+            "--tools",
+            "",
+            "--output-format",
+            "text",
+        ])
+        // neutral cwd so no project CLAUDE.md / files get pulled into context
+        .current_dir(env::temp_dir())
+        .output()
+        .map_err(|e| format!("claude-code: cannot run `{bin}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "claude-code: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn run(backend: &str, q: &str, sys: &str, model: Option<String>) -> Result<String, String> {
+    match backend {
+        "ollama" => ollama(q, sys, model),
+        "bedrock" => bedrock(q, sys, model),
+        "anthropic" => anthropic(q, sys, model),
+        "openai" => openai(q, sys, model),
+        "claude-code" | "claude" => claude_code(q, sys, model),
+        other => Err(format!(
+            "unknown PSST_BACKEND '{other}' (ollama|bedrock|anthropic|openai|claude-code|auto)"
+        )),
+    }
+}
+
+const HELP: &str = "psst: turn a request into a shell command, preloaded at your next prompt
+
+usage:
+  psst \"what you want to do\"
+  psst --setup     detect/choose a backend (ollama, bedrock, claude-code, anthropic, openai)
+  psst --config    show the active backend, model and config path
+  psst --help
+
+env overrides: PSST_BACKEND, PSST_MODEL, PSST_HOST (see README)";
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--setup") => return setup::run(),
+        Some("--help") | Some("-h") => return println!("{HELP}"),
+        Some("--config") => {
+            println!(
+                "backend: {}\nmodel:   {}\nconfig:  {}",
+                setting("backend").unwrap_or_else(|| "ollama (default)".into()),
+                setting("model").unwrap_or_else(|| "(backend default)".into()),
+                setup::config_path().display()
+            );
+            return;
+        }
+        _ => {}
+    }
+    let query = args.join(" ");
+    if query.trim().is_empty() {
+        eprintln!("usage: psst \"what you want to do\"   (first time? run: psst --setup)");
+        exit(2);
+    }
+    let system = system_prompt();
+    let model = setting("model");
+    let backend = setting("backend").unwrap_or_else(|| "ollama".into());
+
+    let tty = std::io::stderr().is_terminal();
+    if tty {
+        eprint!("thinking…");
+    }
+
+    let result = if backend == "auto" {
+        // PSST_MODEL is backend-specific, so it is ignored in auto mode
+        let mut errs = Vec::new();
+        let mut found = None;
+        for b in ["ollama", "bedrock", "anthropic", "openai", "claude-code"] {
+            match run(b, &query, &system, None) {
+                Ok(s) if !clean(&s).is_empty() => {
+                    found = Some(s);
+                    break;
+                }
+                Ok(_) => errs.push(format!("{b}: empty reply")),
+                Err(e) => errs.push(e),
+            }
+        }
+        found.ok_or_else(|| errs.join("\n"))
+    } else {
+        run(&backend, &query, &system, model)
+    };
+
+    if tty {
+        eprint!("\r\x1b[K");
+    }
+    match result {
+        Ok(raw) => {
+            let cmd = clean(&raw);
+            if cmd.is_empty() {
+                eprintln!("psst: model returned no command");
+                exit(1);
+            }
+            println!("{cmd}");
+        }
+        Err(e) => {
+            eprintln!("psst: {e}");
+            exit(1);
+        }
+    }
+}
