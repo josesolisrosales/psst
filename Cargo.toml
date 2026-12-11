@@ -1,0 +1,31 @@
+[package]
+name = "psst-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Turn a natural-language request into one shell command, preloaded at your next prompt"
+license = "MIT"
+repository = "https://github.com/josesolisrosales/psst"
+homepage = "https://github.com/josesolisrosales/psst"
+publish = false
+
+[[bin]]
+name = "psst-bin"
+path = "src/main.rs"
+
+[dependencies]
+ureq = { version = "2", features = ["json"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+# publish = false hides the package from dist; opt back in so releases build binaries
+[package.metadata.dist]
+dist = true

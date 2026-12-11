@@ -1,0 +1,8 @@
+[workspace]
+# Nothing is published to a registry: versions are read from git tags and released
+# (tagged) from there. Cargo.toml has publish = false.
+git_only = true
+# cargo-dist builds the artifacts and creates the GitHub Release when the tag is pushed.
+git_release_enable = false
+git_tag_name = "v{{ version }}"
+changelog_update = true
