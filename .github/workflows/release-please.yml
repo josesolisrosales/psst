@@ -1,0 +1,28 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-please:
+    if: github.repository_owner == 'josesolisrosales'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      # Opens/updates a release PR from conventional commits (bumps Cargo.toml and
+      # Cargo.lock, writes CHANGELOG.md). Merging it creates the v<version> tag and the
+      # GitHub Release; cargo-dist's release workflow then attaches the binaries.
+      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        with:
+          # A PAT, not GITHUB_TOKEN: events from GITHUB_TOKEN do not trigger workflows,
+          # so the tag would not start cargo-dist and the release PR would not run CI.
+          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          target-branch: ${{ github.ref_name }}
