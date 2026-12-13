@@ -58,3 +58,10 @@ was dropped by the user (tap + GitHub Releases suffice).
 - Settings > Actions: allow Actions to create PRs; release-plz token if the
   release PR must trigger CI.
 - Optional branch protection on `main`.
+
+## Update 2026-12-13: release-please replaces release-plz
+The repository uses SHA-256 object IDs, which release-plz's libgit2 cannot open, so its
+release-PR job failed (`unknown object format 'sha256'`). Versioning and changelog now use
+release-please (GitHub API only). It creates the tag and GitHub Release; cargo-dist's host
+job attaches artifacts to the existing Release instead of creating it. The `release-pr`
+secret `RELEASE_PLZ_TOKEN` is reused (name kept; it is a fine-grained PAT).
