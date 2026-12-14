@@ -124,7 +124,7 @@ zsh tests/shell/zsh_test.zsh        # drives an interactive zsh through a pty
 python3 -I tests/shell/bash_test.py # drives bash 4+ through a pty (skips on bash 3.2)
 ```
 
-Releases are automated: merging to `main` lets [release-plz](https://release-plz.dev) open a release PR from conventional commits. Merging that PR tags the version, and [cargo-dist](https://github.com/axodotdev/cargo-dist) builds the binaries, creates the GitHub Release, and updates the Homebrew tap.
+Releases are automated. [release-please](https://github.com/googleapis/release-please) keeps a release PR open that bumps the version (`Cargo.toml`, `Cargo.lock`) and writes `CHANGELOG.md` from [conventional commits](https://www.conventionalcommits.org) (`feat:` bumps the minor version, `fix:` the patch; before 1.0, breaking changes bump the minor version). Merging that PR creates the `v<version>` tag and GitHub Release, and [cargo-dist](https://github.com/axodotdev/cargo-dist) then builds the binaries, attaches them to the Release, and updates the Homebrew tap.
 
 ## License
 
